@@ -1,0 +1,56 @@
+# Default values for muster-ui.
+
+replicaCount: 1
+
+image:
+  # Build from the repository root and push to your registry:
+  #   docker build -t <registry>/muster-ui:0.1.0 .
+  repository: muster-ui
+  tag: ""
+  pullPolicy: IfNotPresent
+
+imagePullSecrets: []
+nameOverride: ""
+fullnameOverride: ""
+
+muster:
+  # The MCP endpoint of the muster aggregator the console manages.
+  # Inside the cluster this is the muster Service and its aggregator port.
+  url: "http://muster.muster.svc.cluster.local:8090/mcp"
+  # Per-request timeout in milliseconds.
+  timeoutMs: 60000
+  # When muster protects /mcp with OAuth, point this at an existing Secret
+  # holding a bearer token muster accepts. The token stays on the console
+  # server and is never sent to the browser.
+  tokenSecret:
+    name: ""
+    key: "token"
+
+service:
+  type: ClusterIP
+  port: 80
+
+ingress:
+  enabled: false
+  className: ""
+  annotations: {}
+  hosts:
+    - host: muster-ui.local
+      paths:
+        - path: /
+          pathType: Prefix
+  tls: []
+
+resources:
+  requests:
+    cpu: 10m
+    memory: 32Mi
+  limits:
+    cpu: 200m
+    memory: 128Mi
+
+podAnnotations: {}
+
+nodeSelector: {}
+tolerations: []
+affinity: {}

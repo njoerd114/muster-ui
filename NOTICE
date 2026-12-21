@@ -1,0 +1,11 @@
+muster console
+Copyright 2026 Niklas Beinghaus Digitale Produkte Einzelunternehmen
+Licensed under the Apache License, Version 2.0 (see LICENSE), the same license
+as muster (https://github.com/giantswarm/muster).
+
+Attribution:
+- public/logo.svg and the design concept (pattern-sheet colours, seams,
+  typography and motifs) are taken from the muster project, Copyright Giant
+  Swarm GmbH, licensed under the Apache License, Version 2.0.
+- The IBM Plex fonts in public/fonts/ are licensed under the SIL Open Font
+  License, Version 1.1; see public/fonts/LICENSE-IBM-Plex.txt.

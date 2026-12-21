@@ -1,0 +1,21 @@
+{
+  "name": "muster-console",
+  "version": "0.1.0",
+  "private": true,
+  "description": "A small web UI for managing a muster instance, deployable standalone or in Kubernetes.",
+  "type": "module",
+  "license": "Apache-2.0",
+  "author": "Niklas Beinghaus Digitale Produkte Einzelunternehmen",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "start": "node server.js",
+    "test": "node --test",
+    "test:e2e": "playwright test",
+    "test:all": "npm test && npm run test:e2e"
+  },
+  "devDependencies": {
+    "@playwright/test": "^1.66.1"
+  }
+}

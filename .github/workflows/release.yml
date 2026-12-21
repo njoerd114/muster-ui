@@ -1,0 +1,237 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Tag to build and publish (for example v0.2.0)"
+        required: true
+        type: string
+  workflow_call:
+    inputs:
+      tag:
+        description: "Tag to build and publish"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+env:
+  REGISTRY: ghcr.io
+
+jobs:
+  verify:
+    name: Verify source
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Unit and integration tests
+        run: npm test
+
+      - name: Check tag matches package.json and Chart.yaml
+        env:
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          VERSION="${TAG#v}"
+          PKG="$(node -p "JSON.parse(require('fs').readFileSync('package.json', 'utf8')).version")"
+          CHART="$(node -e "const fs=require('fs');const m=fs.readFileSync('helm/muster-ui/Chart.yaml','utf8').match(/^version:\s*[\"']?([^\"'\s]+)/m);console.log(m?m[1]:'')")"
+          echo "tag=$TAG version=$VERSION package=$PKG chart=$CHART"
+          test "$VERSION" = "$PKG" || { echo "::error::tag $TAG does not match package.json version $PKG"; exit 1; }
+          test "$VERSION" = "$CHART" || { echo "::error::tag $TAG does not match helm/muster-ui/Chart.yaml version $CHART"; exit 1; }
+
+  image:
+    name: Build, sign and attest image
+    needs: verify
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+    outputs:
+      digest: ${{ steps.build.outputs.digest }}
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+
+      - name: Resolve version and image name
+        id: version
+        env:
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          {
+            echo "tag=${TAG}"
+            echo "version=${TAG#v}"
+            echo "image=${REGISTRY}/${GITHUB_REPOSITORY,,}"
+          } >> "$GITHUB_OUTPUT"
+
+      - uses: docker/setup-qemu-action@v4
+
+      - uses: docker/setup-buildx-action@v4
+
+      - uses: docker/login-action@v4
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Image metadata
+        id: meta
+        uses: docker/metadata-action@v6
+        with:
+          images: ${{ steps.version.outputs.image }}
+          tags: |
+            type=semver,pattern={{version}},value=${{ steps.version.outputs.tag }}
+            type=semver,pattern={{major}}.{{minor}},value=${{ steps.version.outputs.tag }}
+            type=semver,pattern={{major}},value=${{ steps.version.outputs.tag }}
+            type=raw,value=latest
+
+      - name: Build and push image
+        id: build
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          provenance: mode=max
+          sbom: false
+
+      - uses: sigstore/cosign-installer@v4.1.4
+
+      - name: Sign the image (keyless)
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: cosign sign --yes "${{ steps.version.outputs.image }}@${DIGEST}"
+
+      - name: Generate CycloneDX SBOM for the image
+        uses: anchore/sbom-action@v0
+        with:
+          image: ${{ steps.version.outputs.image }}@${{ steps.build.outputs.digest }}
+          registry-username: ${{ github.actor }}
+          registry-password: ${{ secrets.GITHUB_TOKEN }}
+          format: cyclonedx-json
+          output-file: sbom-image.cyclonedx.json
+          upload-artifact: false
+          upload-release-assets: false
+
+      - name: Attest the SBOM to the image
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: cosign attest --yes --type cyclonedx --predicate sbom-image.cyclonedx.json "${{ steps.version.outputs.image }}@${DIGEST}"
+
+      - name: Sign the SBOM blob (keyless)
+        run: cosign sign-blob --yes --bundle sbom-image.cyclonedx.json.bundle sbom-image.cyclonedx.json
+
+      - name: Verify the image signature
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          cosign verify \
+            --certificate-identity-regexp "^https://github\\.com/${GITHUB_REPOSITORY}/\\.github/workflows/release\\.yml@" \
+            --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+            "${{ steps.version.outputs.image }}@${DIGEST}"
+
+      - name: Upload SBOM artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: sbom
+          path: |
+            sbom-image.cyclonedx.json
+            sbom-image.cyclonedx.json.bundle
+          retention-days: 1
+
+  publish:
+    name: Publish release assets
+    needs: [verify, image]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      packages: write
+      id-token: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+
+      - uses: azure/setup-helm@v5
+
+      - uses: sigstore/cosign-installer@v4.1.4
+
+      - name: Download SBOM from the image job
+        uses: actions/download-artifact@v8
+        with:
+          name: sbom
+          path: dist
+
+      - name: Resolve version
+        id: version
+        env:
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          {
+            echo "tag=${TAG}"
+            echo "version=${TAG#v}"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Build standalone tarball
+        run: |
+          VERSION="${{ steps.version.outputs.version }}"
+          STAGE="muster-console-${VERSION}"
+          mkdir -p "dist/${STAGE}"
+          cp -R server.js package.json README.md LICENSE NOTICE public "dist/${STAGE}/"
+          tar -C dist -czf "dist/muster-console-${VERSION}.tar.gz" "${STAGE}"
+          rm -rf "dist/${STAGE}"
+
+      - name: Package Helm chart
+        run: |
+          VERSION="${{ steps.version.outputs.version }}"
+          helm package helm/muster-ui --destination dist --version "${VERSION}" --app-version "${VERSION}"
+
+      - name: Write checksums
+        working-directory: dist
+        run: sha256sum muster-console-*.tar.gz muster-ui-*.tgz sbom-image.cyclonedx.json > checksums.txt
+
+      - name: Sign checksums and chart (keyless)
+        working-directory: dist
+        run: |
+          cosign sign-blob --yes --bundle checksums.txt.bundle checksums.txt
+          CHART="$(ls muster-ui-*.tgz)"
+          cosign sign-blob --yes --bundle "${CHART}.bundle" "${CHART}"
+
+      - name: Push Helm chart to GHCR
+        run: |
+          echo "${{ secrets.GITHUB_TOKEN }}" | helm registry login ghcr.io --username "${{ github.actor }}" --password-stdin
+          OCI_REPO="oci://ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/charts"
+          helm push dist/muster-ui-*.tgz "${OCI_REPO}"
+
+      - name: Attach artifacts to the GitHub release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.version.outputs.tag }}
+        run: |
+          if ! gh release view "$TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            gh release create "$TAG" --repo "${{ github.repository }}" --title "$TAG" --generate-notes
+          fi
+          gh release upload "$TAG" dist/* --clobber --repo "${{ github.repository }}"

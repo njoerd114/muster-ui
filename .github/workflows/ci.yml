@@ -1,0 +1,188 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: Node ${{ matrix.node }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        node: [20, 22, 24]
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: ${{ matrix.node }}
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Syntax check
+        run: |
+          node --check server.js
+          node --check public/app.js
+          node --check test/server.test.js
+          node --check test-support/fake-muster.js
+
+      - name: Validate JSON files
+        run: |
+          for file in package.json package-lock.json release-please-config.json .release-please-manifest.json; do
+            node -e "JSON.parse(require('fs').readFileSync(process.argv[1], 'utf8'))" "$file"
+            echo "ok $file"
+          done
+
+      - name: Unit and integration tests
+        run: npm test
+
+  e2e:
+    name: Browser tests (Playwright)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Install Chromium
+        run: npx playwright install --with-deps chromium
+
+      - name: Run browser tests
+        run: npm run test:e2e
+
+      - name: Upload Playwright report
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: playwright-report
+          path: |
+            playwright-report
+            test-results
+          retention-days: 7
+
+  helm:
+    name: Helm chart
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: azure/setup-helm@v5
+
+      - name: Lint chart
+        run: helm lint helm/muster-ui --strict
+
+      - name: Render and package chart
+        run: |
+          helm template test helm/muster-ui > rendered-default.yaml
+          helm template test helm/muster-ui \
+            --set ingress.enabled=true \
+            --set muster.tokenSecret.name=token \
+            --set muster.tokenSecret.key=token > rendered-full.yaml
+          helm package helm/muster-ui --destination dist
+
+      - name: Validate rendered manifests
+        run: |
+          for file in rendered-default.yaml rendered-full.yaml; do
+            docker run --rm -i ghcr.io/yannh/kubeconform:latest -strict -summary < "$file"
+          done
+
+  docker:
+    name: Docker image
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: docker/setup-buildx-action@v4
+
+      - name: Build image
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          load: true
+          tags: muster-console:ci
+
+      - name: Smoke test the image (read-only root filesystem)
+        run: |
+          docker run -d --rm --name muster-console-ci --read-only \
+            -p 18080:8080 -e MUSTER_URL=http://127.0.0.1:8090/mcp muster-console:ci
+          trap 'docker logs muster-console-ci || true' EXIT
+          attempts=0
+          until curl -fsS http://127.0.0.1:18080/healthz > /dev/null; do
+            attempts=$((attempts + 1))
+            if [ "$attempts" -ge 30 ]; then
+              echo "::error::muster console did not become healthy"
+              exit 1
+            fi
+            sleep 1
+          done
+          curl -fsS http://127.0.0.1:18080/healthz
+          curl -fsS http://127.0.0.1:18080/readyz
+          curl -fsS http://127.0.0.1:18080/ | grep -q "muster console"
+          curl -fsS http://127.0.0.1:18080/api/instance | grep -q '"connected":false'
+          curl -fsS http://127.0.0.1:18080/style.css | grep -q "IBM Plex"
+          docker stop muster-console-ci
+
+  package:
+    name: Standalone tarball
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+
+      - name: Build the standalone tarball
+        run: |
+          VERSION="$(node -p "JSON.parse(require('fs').readFileSync('package.json', 'utf8')).version")"
+          echo "VERSION=${VERSION}" >> "$GITHUB_ENV"
+          STAGE="muster-console-${VERSION}"
+          mkdir -p "dist/${STAGE}"
+          cp -R server.js package.json README.md LICENSE NOTICE public "dist/${STAGE}/"
+          tar -C dist -czf "dist/muster-console-${VERSION}.tar.gz" "${STAGE}"
+          rm -rf "dist/${STAGE}"
+
+      - name: Run the extracted tarball
+        run: |
+          mkdir -p /tmp/console
+          tar -xzf dist/muster-console-*.tar.gz -C /tmp/console
+          DIRECTORY="$(ls -d /tmp/console/muster-console-*)"
+          (cd "$DIRECTORY" && PORT=18081 HOST=127.0.0.1 node server.js > /tmp/console.log 2>&1) &
+          attempts=0
+          until curl -fsS http://127.0.0.1:18081/healthz > /dev/null; do
+            attempts=$((attempts + 1))
+            if [ "$attempts" -ge 30 ]; then
+              cat /tmp/console.log
+              exit 1
+            fi
+            sleep 1
+          done
+          curl -fsS http://127.0.0.1:18081/api/instance | grep -q "\"console\":{\"version\":\"${VERSION}\"}"
+          pkill -f "node server.js" || true
+
+  workflows:
+    name: Workflow lint (actionlint)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Lint GitHub Actions workflows
+        run: docker run --rm -v "$PWD:/repo" --workdir /repo rhysd/actionlint:latest -color

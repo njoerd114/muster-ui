@@ -1,0 +1,17 @@
+muster console is deployed as {{ include "muster-ui.fullname" . }}.
+
+It manages the muster endpoint:
+  {{ .Values.muster.url }}
+
+Reach it with a port-forward:
+  kubectl -n {{ .Release.Namespace }} port-forward svc/{{ include "muster-ui.fullname" . }} {{ .Values.service.port }}:8080
+  open http://localhost:{{ .Values.service.port }}
+
+{{- if not .Values.muster.tokenSecret.name }}
+This deployment sends no bearer token. If muster protects /mcp with OAuth,
+create a Secret holding a token and set muster.tokenSecret.name and
+muster.tokenSecret.key.
+{{- end }}
+
+The console has no login of its own: expose it only where its users are trusted,
+or put an authenticating proxy in front of it.
